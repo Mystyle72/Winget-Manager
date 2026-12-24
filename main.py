@@ -10,6 +10,8 @@ import customtkinter as ctk
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
+APP_VERSION = "1.1"
+
 # Timeout (secondi) per evitare che winget blocchi l'app all'infinito
 REFRESH_TIMEOUT = 30
 COMMAND_TIMEOUT = 300
@@ -261,7 +263,7 @@ class WingetManagerApp(ctk.CTk):
 
         self.lang = "it"  # Lingua predefinita: Italiano
 
-        self.title(self.tr("title"))
+        self.title(f"{self.tr('title')} v{APP_VERSION}")
         self.geometry("1120x700")
 
         self.grid_columnconfigure(0, weight=1)
@@ -533,7 +535,7 @@ class WingetManagerApp(ctk.CTk):
         self.apply_language()
 
     def apply_language(self):
-        self.title(self.tr("title"))
+        self.title(f"{self.tr('title')} v{APP_VERSION}")
 
         self.search_entry.configure(placeholder_text=self.tr("search_placeholder"))
         self.btn_search.configure(text=self.tr("btn_search"))
