@@ -1,12 +1,86 @@
 import json
+import os
 import re
 import subprocess
 import threading
-from tkinter import filedialog, ttk
+import time
+from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
+
+# Timeout (secondi) per evitare che winget blocchi l'app all'infinito
+REFRESH_TIMEOUT = 30
+COMMAND_TIMEOUT = 300
+BATCH_ITEM_TIMEOUT = 900
+
+# Versioni considerate "sconosciute" in varie localizzazioni di winget
+UNKNOWN_VERSIONS = {
+    "unknown", "sconosciuto", "unbekannt", "inconnu", "desconocido",
+    "desconhecido", "desconegut", "onbekend", "nieznana", "неизвестно",
+    "不明", "알 수 없음", "không rõ", "bilinmiyor",
+}
+
+
+def console_creation_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def resolve_executable(name: str) -> str | None:
+    """Risolve un eseguibile in percorso assoluto evitando la directory corrente
+    (su Windows CreateProcess cerca prima la cwd: potenziale hijack)."""
+    exe_name = name + ".exe"
+    candidate_dirs = []
+
+    local_appdata = os.environ.get("LOCALAPPDATA", "")
+    if local_appdata:
+        candidate_dirs.append(os.path.join(local_appdata, "Microsoft", "WindowsApps"))
+    windir = os.environ.get("SystemRoot", os.environ.get("WINDIR", ""))
+    if windir:
+        candidate_dirs.append(os.path.join(windir, "System32"))
+    candidate_dirs.extend(os.environ.get("PATH", "").split(os.pathsep))
+
+    forbidden = {
+        os.path.normcase(os.path.abspath(p))
+        for p in (os.getcwd(), os.path.dirname(os.path.abspath(__file__)))
+    }
+
+    seen = set()
+    for folder in candidate_dirs:
+        folder = folder.strip().strip('"')
+        if not folder:
+            continue
+        try:
+            folder_abs = os.path.abspath(folder)
+        except OSError:
+            continue
+        key = os.path.normcase(folder_abs)
+        if key in forbidden or key in seen:
+            continue
+        seen.add(key)
+        exe_path = os.path.join(folder_abs, exe_name)
+        if os.path.isfile(exe_path):
+            return exe_path
+    return None
+
+
+def is_safe_winget_arg(value: str, max_len: int = 512) -> bool:
+    """Valida un argomento testuale passato a winget (senza shell): niente
+    opzioni iniettate (prefisso '-'), niente caratteri di controllo."""
+    if not value or len(value) > max_len:
+        return False
+    if value.startswith("-") or value in (".", ".."):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    return True
+
+
+def is_valid_package_id(pkg_id: str) -> bool:
+    """Valida un ID pacchetto. Gli ID ARP di winget possono contenere spazi e
+    backslash (es. 'ARP\\Machine\\X64\\Mozilla Firefox'), quindi sono ammessi."""
+    return is_safe_winget_arg(pkg_id) and any(ch.isalnum() for ch in pkg_id)
 
 
 TRANSLATIONS = {
@@ -78,6 +152,21 @@ TRANSLATIONS = {
         "status_install_done": "Installazione completata",
         "completed_fallback": "Completato.",
         "error_prefix": "Errore: {err}",
+        "err_invalid_input": "Input non valido: non può iniziare con '-' né contenere spazi.",
+        "status_winget_missing": "winget non trovato nel sistema",
+        "status_select_from_results": "Trovati più pacchetti: seleziona quello desiderato nella tabella",
+        "status_no_results": "Nessun pacchetto trovato per '{query}'",
+        "log_uninstall_start": "Avvio rimozione: {ids}",
+        "log_uninstall_item": "\n--- Rimozione {pid} ---",
+        "log_uninstall_cancelled": "\n[Rimozione annullata dall'utente]",
+        "status_uninstalling_n": "Rimozione di {count} app...",
+        "status_uninstall_done": "Rimozione completata",
+        "confirm_title": "Conferma",
+        "confirm_uninstall": "Rimuovere {count} app selezionate?\n\n{ids}",
+        "confirm_upgrade": "Aggiornare {count} app selezionate?\n\n{ids}",
+        "confirm_hidden_note": "\n\nNota: altre {count} app spuntate sono nascoste dal filtro e non saranno incluse.",
+        "log_timeout": "\n[Timeout: processo interrotto]",
+        "err_timeout": "Timeout: il processo winget non ha risposto in tempo.",
     },
     "en": {
         "title": "Winget Manager",
@@ -147,6 +236,21 @@ TRANSLATIONS = {
         "status_install_done": "Installation completed",
         "completed_fallback": "Completed.",
         "error_prefix": "Error: {err}",
+        "err_invalid_input": "Invalid input: it cannot start with '-' or contain spaces.",
+        "status_winget_missing": "winget not found on this system",
+        "status_select_from_results": "Multiple packages found: select the one you want in the table",
+        "status_no_results": "No packages found for '{query}'",
+        "log_uninstall_start": "Starting removal: {ids}",
+        "log_uninstall_item": "\n--- Removing {pid} ---",
+        "log_uninstall_cancelled": "\n[Removal cancelled by user]",
+        "status_uninstalling_n": "Removing {count} apps...",
+        "status_uninstall_done": "Removal completed",
+        "confirm_title": "Confirm",
+        "confirm_uninstall": "Remove {count} selected apps?\n\n{ids}",
+        "confirm_upgrade": "Upgrade {count} selected apps?\n\n{ids}",
+        "confirm_hidden_note": "\n\nNote: {count} more checked apps are hidden by the filter and will be ignored.",
+        "log_timeout": "\n[Timeout: process terminated]",
+        "err_timeout": "Timeout: the winget process did not respond in time.",
     },
 }
 
@@ -167,10 +271,15 @@ class WingetManagerApp(ctk.CTk):
         self.current_mode = None      # "list", "upgrade", "pin", "search"
         self.current_process = None   # Riferimento al Popen attivo
         self.cancel_requested = False # Flag per fermare anche eventuali batch
+        self.busy = False             # True mentre un comando winget è in esecuzione
         self.all_items = []           # Dati completi restituiti da winget
         self.visible_items = []       # Dati attualmente visibili dopo il filtro
         self.checked_ids = set()      # ID delle app spuntate
         self.pinned_ids = set()       # ID delle app con PIN attivo
+
+        # Percorsi assoluti risolti una sola volta (no hijack tramite cwd/PATH)
+        self.winget_path = resolve_executable("winget")
+        self.taskkill_path = resolve_executable("taskkill")
 
         # --- Barra superiore: ricerca online, installazione e lingua ---
         top_frame = ctk.CTkFrame(self)
@@ -407,7 +516,11 @@ class WingetManagerApp(ctk.CTk):
         self.log_box.insert("0.0", self.tr("log_welcome"))
 
         # Carica in background la lista dei PIN all'avvio per colorare subito le app bloccate
-        self.after(200, self.refresh_pinned_ids_silently)
+        if self.winget_path:
+            self.after(200, self.refresh_pinned_ids_silently)
+        else:
+            self.status_label.configure(text=self.tr("status_winget_missing"), text_color="red")
+            self.log(self.tr("err_no_winget"))
 
     def tr(self, key: str, **kwargs) -> str:
         """Restituisce il testo tradotto nella lingua corrente."""
@@ -466,31 +579,67 @@ class WingetManagerApp(ctk.CTk):
     def set_busy(self, busy: bool, msg: str = None):
         if msg is None:
             msg = self.tr("status_ready")
+        self.busy = busy
         state = "disabled" if busy else "normal"
-        for btn in (
-            self.btn_search, self.btn_clear_search, self.btn_install, self.btn_list,
-            self.btn_upgrades, self.btn_upgrade_selected, self.btn_select_all,
-            self.btn_pins, self.chk_unknown, self.btn_export,
+        for widget in (
+            self.search_entry, self.lang_menu, self.btn_search, self.btn_clear_search,
+            self.btn_install, self.btn_list, self.btn_upgrades, self.btn_upgrade_selected,
+            self.btn_select_all, self.btn_pins, self.chk_unknown, self.btn_export,
             self.btn_pin_selected, self.btn_unpin_selected, self.btn_uninstall_selected
         ):
-            btn.configure(state=state)
+            widget.configure(state=state)
         self.btn_cancel.configure(state="normal" if busy else "disabled")
         self.status_label.configure(text=msg, text_color="orange" if busy else "gray")
 
+    def winget_cmd(self, *args: str) -> list[str] | None:
+        """Costruisce il comando winget usando il percorso assoluto risolto."""
+        if not self.winget_path:
+            self.status_label.configure(text=self.tr("status_winget_missing"), text_color="red")
+            self.log(self.tr("err_no_winget"))
+            return None
+        return [self.winget_path, *args]
+
+    def kill_process_tree(self, proc):
+        """Termina il processo e i suoi figli (usato da cancel e timeout)."""
+        if not proc or proc.poll() is not None:
+            return
+        try:
+            taskkill = self.taskkill_path or "taskkill"
+            subprocess.run(
+                [taskkill, "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                creationflags=console_creation_flags(),
+            )
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
     def refresh_pinned_ids_silently(self):
         """Aggiorna in background self.pinned_ids senza interferire con la vista corrente."""
+        if not self.winget_path:
+            return
+
         def worker():
             try:
-                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 res = subprocess.run(
-                    ["winget", "pin", "list", "--accept-source-agreements", "--disable-interactivity"],
+                    [
+                        self.winget_path, "pin", "list",
+                        "--accept-source-agreements", "--disable-interactivity"
+                    ],
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    creationflags=creation_flags
+                    creationflags=console_creation_flags(),
+                    timeout=REFRESH_TIMEOUT,
                 )
-                items = self.parse_winget_table(res.stdout or "")
-                self.pinned_ids = {item["id"] for item in items}
-                if self.all_items:
-                    self.after(0, self.apply_filter)
+                pinned = {item["id"] for item in self.parse_winget_table(res.stdout or "")}
+
+                def apply():
+                    self.pinned_ids = pinned
+                    if self.all_items:
+                        self.apply_filter()
+
+                self.after(0, apply)
             except Exception:
                 pass
 
@@ -501,7 +650,11 @@ class WingetManagerApp(ctk.CTk):
             self.status_label.configure(text=self.tr("status_no_export"), text_color="red")
             return
 
-        data_to_export = self.visible_items if self.visible_items else self.all_items
+        # Esporta esattamente ciò che è visibile (rispetta filtro e opzione unknown)
+        data_to_export = self.visible_items
+        if not data_to_export:
+            self.status_label.configure(text=self.tr("status_no_export"), text_color="red")
+            return
 
         default_name = f"winget_{self.current_mode or 'export'}.json"
         file_path = filedialog.asksaveasfilename(
@@ -549,7 +702,10 @@ class WingetManagerApp(ctk.CTk):
 
     def log_stream(self, text: str, replace_last: bool = False):
         if replace_last:
-            self.log_box.delete("end-2l linestart", "end-1c")
+            # Cancella l'ultima riga solo se esiste oltre l'intestazione del comando
+            end_row = int(self.log_box.index("end-1c").split(".")[0])
+            if end_row > 2:
+                self.log_box.delete("end-2l linestart", "end-1c")
         self.log_box.insert("end", text + "\n")
         self.log_box.see("end")
 
@@ -561,27 +717,30 @@ class WingetManagerApp(ctk.CTk):
 
         proc = self.current_process
         if proc and proc.poll() is None:
-            try:
-                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    creationflags=creation_flags
-                )
-            except Exception:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+            self.kill_process_tree(proc)
+
+    def reload_current_view(self):
+        """Ricarica la vista corrente con il comando winget corretto per la modalità."""
+        mode = self.current_mode
+        if mode == "pin":
+            self.list_pins()
+        elif mode == "search":
+            if self.search_entry.get().strip():
+                self.search_pkg()
+        elif mode == "list":
+            self.load_table("list")
+        else:
+            self.load_table("upgrade")
 
     def update_status_count(self):
         if self.all_items:
+            visible_ids = {item["id"] for item in self.visible_items}
             self.status_label.configure(
                 text=self.tr(
                     "status_count",
                     visible=len(self.visible_items),
                     total=len(self.all_items),
-                    checked=len(self.checked_ids)
+                    checked=len(self.checked_ids & visible_ids)
                 ),
                 text_color="gray"
             )
@@ -610,12 +769,30 @@ class WingetManagerApp(ctk.CTk):
             self.update_status_count()
 
     def get_selected_ids(self) -> list[str]:
+        # Usa solo gli elementi visibili: evita di agire su righe nascoste dal filtro
         if self.checked_ids:
-            return [item["id"] for item in self.all_items if item["id"] in self.checked_ids]
+            return [item["id"] for item in self.visible_items if item["id"] in self.checked_ids]
         return list(self.tree.selection())
 
+    def count_hidden_checked(self) -> int:
+        visible_ids = {item["id"] for item in self.visible_items}
+        return len([pid for pid in self.checked_ids if pid not in visible_ids])
+
+    def confirm_destructive(self, key: str, ids: list[str]) -> bool:
+        msg = self.tr(key, count=len(ids), ids=", ".join(ids))
+        hidden = self.count_hidden_checked()
+        if hidden:
+            msg += self.tr("confirm_hidden_note", count=hidden)
+        return messagebox.askyesno(self.tr("confirm_title"), msg, parent=self)
+
     def list_pins(self):
-        cmd = ["winget", "pin", "list", "--accept-source-agreements", "--disable-interactivity"]
+        if self.busy:
+            return
+        cmd = self.winget_cmd(
+            "pin", "list", "--accept-source-agreements", "--disable-interactivity"
+        )
+        if cmd is None:
+            return
 
         def handle_output(output: str):
             items = self.parse_winget_table(output)
@@ -644,27 +821,51 @@ class WingetManagerApp(ctk.CTk):
         if not selected:
             self.status_label.configure(text=self.tr("status_sel_uninstall"), text_color="red")
             return
-        self.uninstall_single(selected[0])
+        if not self.confirm_destructive("confirm_uninstall", selected):
+            return
+        if not self.winget_path:
+            self.winget_cmd()  # mostra errore winget mancante
+            return
+        self.run_batch(
+            selected,
+            make_cmd=lambda pid: self.winget_cmd("uninstall", "--id", pid, "--exact"),
+            item_log_key="log_uninstall_item",
+            start_log_key="log_uninstall_start",
+            start_status_key="status_uninstalling_n",
+            done_status_key="status_uninstall_done",
+            cancelled_log_key="log_uninstall_cancelled",
+            reload_after=True,
+        )
 
     def pin_single(self, pkg_id: str):
         """Blocca l'app alla versione attuale per escluderla dagli aggiornamenti."""
-        cmd = ["winget", "pin", "add", "--id", pkg_id, "--exact"]
+        if not is_valid_package_id(pkg_id):
+            self.status_label.configure(text=self.tr("err_invalid_input"), text_color="red")
+            return
+        cmd = self.winget_cmd("pin", "add", "--id", pkg_id, "--exact")
+        if cmd is None:
+            return
 
         def on_done(out: str):
             self.log(out)
             self.pinned_ids.add(pkg_id)
-            self.load_table(self.current_mode or "upgrade")
+            self.reload_current_view()
 
         self.run_command_async(cmd, on_done=on_done)
 
     def unpin_single(self, pkg_id: str):
         """Rimuove il blocco (pin) dall'app."""
-        cmd = ["winget", "pin", "remove", "--id", pkg_id, "--exact"]
+        if not is_valid_package_id(pkg_id):
+            self.status_label.configure(text=self.tr("err_invalid_input"), text_color="red")
+            return
+        cmd = self.winget_cmd("pin", "remove", "--id", pkg_id, "--exact")
+        if cmd is None:
+            return
 
         def on_done(out: str):
             self.log(out)
             self.pinned_ids.discard(pkg_id)
-            self.list_pins()
+            self.reload_current_view()
 
         self.run_command_async(cmd, on_done=on_done)
 
@@ -711,7 +912,7 @@ class WingetManagerApp(ctk.CTk):
             if len(row_vals) >= 4:
                 available = row_vals[3]
 
-            if name and pkg_id and pkg_id not in seen_ids:
+            if name and not name.strip().isdigit() and is_valid_package_id(pkg_id) and pkg_id not in seen_ids:
                 seen_ids.add(pkg_id)
                 items.append({
                     "name": name,
@@ -734,7 +935,7 @@ class WingetManagerApp(ctk.CTk):
         self.visible_items = []
 
         for idx, item in enumerate(self.all_items):
-            is_unknown = item["version"].strip().lower() in ("unknown", "sconosciuto")
+            is_unknown = item["version"].strip().lower() in UNKNOWN_VERSIONS
 
             # Se la casella è disattivata, nasconde subito le app con versione sconosciuta in list/upgrade
             if (
@@ -809,15 +1010,20 @@ class WingetManagerApp(ctk.CTk):
                 self.tree.set(pid, "check", "☑")
         self.update_status_count()
 
-    def run_command_async(self, command: list[str], on_done=None, stream: bool = True):
+    def run_command_async(self, command: list[str], on_done=None, stream: bool = True,
+                          timeout: float = COMMAND_TIMEOUT):
+        if self.busy:
+            return
         self.cancel_requested = False
         self.set_busy(True, self.tr("status_running"))
         self.log(f"> {' '.join(command)}", clear=True)
 
         def worker():
             collected_output = []
+            error_msg = None
+            timed_out = False
+            process = None
             try:
-                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 process = subprocess.Popen(
                     command,
                     stdout=subprocess.PIPE,
@@ -826,54 +1032,73 @@ class WingetManagerApp(ctk.CTk):
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
-                    creationflags=creation_flags,
+                    creationflags=console_creation_flags(),
                 )
                 self.current_process = process
+            except FileNotFoundError:
+                error_msg = self.tr("err_no_winget")
+            except Exception as e:
+                error_msg = self.tr("err_unexpected", err=e)
 
-                buffer = []
-                while True:
-                    if self.cancel_requested:
-                        break
-                    ch = process.stdout.read(1)
-                    if not ch and process.poll() is not None:
-                        break
-                    if not ch:
-                        continue
+            if process is not None:
+                try:
+                    buffer = []
+                    start_time = time.monotonic()
+                    while True:
+                        if self.cancel_requested:
+                            break
+                        if time.monotonic() - start_time > timeout:
+                            timed_out = True
+                            self.kill_process_tree(process)
+                            break
+                        ch = process.stdout.read(1)
+                        if not ch:
+                            if process.poll() is not None:
+                                break
+                            time.sleep(0.01)
+                            continue
 
-                    if ch in ("\n", "\r"):
+                        if ch in ("\n", "\r"):
+                            line = "".join(buffer).strip()
+                            buffer.clear()
+                            if line:
+                                collected_output.append(line)
+                                if stream:
+                                    is_progress = ch == "\r" or line in ("-", "\\", "|", "/")
+                                    self.after(0, lambda l=line, p=is_progress: self.log_stream(l, replace_last=p))
+                        else:
+                            buffer.append(ch)
+
+                    if buffer and not self.cancel_requested and not timed_out:
                         line = "".join(buffer).strip()
-                        buffer.clear()
                         if line:
                             collected_output.append(line)
                             if stream:
-                                is_progress = ch == "\r" or line in ("-", "\\", "|", "/")
-                                self.after(0, lambda l=line, p=is_progress: self.log_stream(l, replace_last=p))
-                    else:
-                        buffer.append(ch)
+                                self.after(0, lambda l=line: self.log_stream(l))
 
-                if buffer and not self.cancel_requested:
-                    line = "".join(buffer).strip()
-                    if line:
-                        collected_output.append(line)
-                        if stream:
-                            self.after(0, lambda l=line: self.log_stream(l))
+                    process.wait()
+                except Exception as e:
+                    if not self.cancel_requested and not timed_out:
+                        error_msg = self.tr("err_unexpected", err=e)
+                finally:
+                    if self.current_process is process:
+                        self.current_process = None
 
-                process.wait()
-                full_output = "\n".join(collected_output)
+            full_output = "\n".join(collected_output)
 
-            except FileNotFoundError:
-                full_output = self.tr("err_no_winget")
-                self.after(0, lambda: self.log(full_output))
-            except Exception as e:
-                full_output = self.tr("err_unexpected", err=e)
-                self.after(0, lambda: self.log(full_output))
-            finally:
-                self.current_process = None
+            if error_msg:
+                self.after(0, lambda msg=error_msg: self.log(msg))
+            if timed_out:
+                self.after(0, lambda: self.log(self.tr("log_timeout")))
 
             def finish():
-                if self.cancel_requested:
+                if error_msg:
+                    self.set_busy(False, error_msg)
+                elif self.cancel_requested:
                     self.log(self.tr("log_cancelled"))
                     self.set_busy(False, self.tr("status_cancelled"))
+                elif timed_out:
+                    self.set_busy(False, self.tr("err_timeout"))
                 else:
                     self.set_busy(False, self.tr("status_done"))
                     if on_done:
@@ -884,7 +1109,9 @@ class WingetManagerApp(ctk.CTk):
         threading.Thread(target=worker, daemon=True).start()
 
     def load_table(self, mode: str):
-        cmd = ["winget", mode, "--accept-source-agreements", "--disable-interactivity"]
+        cmd = self.winget_cmd(mode, "--accept-source-agreements", "--disable-interactivity")
+        if cmd is None:
+            return
         # --include-unknown è valido SOLO per 'winget upgrade', NON per 'winget list'
         if mode == "upgrade" and self.include_unknown_var.get():
             cmd.append("--include-unknown")
@@ -896,80 +1123,114 @@ class WingetManagerApp(ctk.CTk):
 
         self.run_command_async(cmd, on_done=handle_output, stream=False)
 
-    def upgrade_single(self, pkg_id: str):
-        cmd = [
-            "winget", "upgrade", "--id", pkg_id, "--exact",
-            "--accept-package-agreements", "--accept-source-agreements"
-        ]
-        if self.include_unknown_var.get():
-            cmd.append("--include-unknown")
-        self.run_command_async(cmd, on_done=lambda out: (self.log(out), self.load_table("upgrade")))
-
-    def uninstall_single(self, pkg_id: str):
-        cmd = ["winget", "uninstall", "--id", pkg_id, "--exact"]
-        self.run_command_async(cmd, on_done=lambda out: (self.log(out), self.load_table(self.current_mode or "list")))
-
-    def upgrade_selected(self):
-        selected = self.get_selected_ids()
-        if not selected:
-            self.status_label.configure(text=self.tr("status_sel_upgrade"), text_color="red")
+    def run_batch(self, ids: list[str], make_cmd, item_log_key: str, start_log_key: str,
+                  start_status_key: str, done_status_key: str, cancelled_log_key: str,
+                  reload_after: bool = True):
+        """Esegue in sequenza comandi winget per più pacchetti, con cancel e timeout."""
+        if self.busy:
             return
-
         self.cancel_requested = False
-        self.set_busy(True, self.tr("status_upgrading_n", count=len(selected)))
-        self.log(self.tr("log_batch_start", ids=", ".join(selected)), clear=True)
+        self.set_busy(True, self.tr(start_status_key, count=len(ids)))
+        self.log(self.tr(start_log_key, ids=", ".join(ids)), clear=True)
 
         def worker():
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            for pid in selected:
+            for pid in ids:
                 if self.cancel_requested:
                     break
-                self.after(0, lambda p=pid: self.log(self.tr("log_batch_item", pid=p)))
-                cmd = [
-                    "winget", "upgrade", "--id", pid, "--exact",
-                    "--accept-package-agreements", "--accept-source-agreements"
-                ]
-                if self.include_unknown_var.get():
-                    cmd.append("--include-unknown")
-
+                self.after(0, lambda p=pid: self.log(self.tr(item_log_key, pid=p)))
+                proc = None
                 try:
                     proc = subprocess.Popen(
-                        cmd,
+                        make_cmd(pid),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
-                        creationflags=creation_flags
+                        creationflags=console_creation_flags(),
                     )
                     self.current_process = proc
-                    out, _ = proc.communicate()
-                    text = out.strip() or self.tr("completed_fallback")
-                    self.after(0, lambda o=text: self.log(o))
+                    timed_out = False
+                    try:
+                        out, _ = proc.communicate(timeout=BATCH_ITEM_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        self.kill_process_tree(proc)
+                        out = ""
+
+                    if timed_out:
+                        self.after(0, lambda: self.log(self.tr("log_timeout")))
+                    else:
+                        text = out.strip() or self.tr("completed_fallback")
+                        self.after(0, lambda o=text: self.log(o))
                 except Exception as e:
                     self.after(0, lambda err=e: self.log(self.tr("error_prefix", err=err)))
                 finally:
-                    self.current_process = None
+                    if self.current_process is proc:
+                        self.current_process = None
 
             def finish():
                 if self.cancel_requested:
-                    self.log(self.tr("log_batch_cancelled"))
+                    self.log(self.tr(cancelled_log_key))
                     self.set_busy(False, self.tr("status_cancelled"))
                 else:
-                    self.set_busy(False, self.tr("status_batch_done"))
-                    self.load_table("upgrade")
+                    self.set_busy(False, self.tr(done_status_key))
+                    if reload_after:
+                        self.reload_current_view()
 
             self.after(0, finish)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def upgrade_selected(self):
+        if self.busy:
+            return
+        selected = self.get_selected_ids()
+        if not selected:
+            self.status_label.configure(text=self.tr("status_sel_upgrade"), text_color="red")
+            return
+        if not self.winget_path:
+            self.winget_cmd()
+            return
+        if not self.confirm_destructive("confirm_upgrade", selected):
+            return
+
+        include_unknown = self.include_unknown_var.get()
+
+        def make_cmd(pid: str) -> list[str]:
+            cmd = [
+                self.winget_path, "upgrade", "--id", pid, "--exact",
+                "--accept-package-agreements", "--accept-source-agreements"
+            ]
+            if include_unknown:
+                cmd.append("--include-unknown")
+            return cmd
+
+        self.run_batch(
+            selected,
+            make_cmd=make_cmd,
+            item_log_key="log_batch_item",
+            start_log_key="log_batch_start",
+            start_status_key="status_upgrading_n",
+            done_status_key="status_batch_done",
+            cancelled_log_key="log_batch_cancelled",
+            reload_after=True,
+        )
 
     def search_pkg(self):
         query = self.search_entry.get().strip()
         if not query:
             self.status_label.configure(text=self.tr("status_search_empty"), text_color="red")
             return
+        if query.startswith("-") or not is_safe_winget_arg(query):
+            self.status_label.configure(text=self.tr("err_invalid_input"), text_color="red")
+            return
 
-        cmd = ["winget", "search", query, "--accept-source-agreements", "--disable-interactivity"]
+        cmd = self.winget_cmd(
+            "search", query, "--accept-source-agreements", "--disable-interactivity"
+        )
+        if cmd is None:
+            return
 
         def handle_output(output: str):
             items = self.parse_winget_table(output)
@@ -981,6 +1242,8 @@ class WingetManagerApp(ctk.CTk):
         self.run_command_async(cmd, on_done=handle_output, stream=False)
 
     def install_pkg(self):
+        if self.busy:
+            return
         selected = self.get_selected_ids()
 
         # Se l'utente ha spuntato (o selezionato) una o più app dalla tabella di ricerca
@@ -988,62 +1251,72 @@ class WingetManagerApp(ctk.CTk):
             self.install_selected(selected)
             return
 
-        # Altrimenti comportamento classico: installa ciò che è scritto nella casella in alto
+        # Altrimenti: cerca il testo inserito e installa solo un pacchetto identificato
+        # con --id --exact (niente match fuzzy che potrebbe installare l'app sbagliata)
         pkg = self.search_entry.get().strip()
         if not pkg:
             self.status_label.configure(text=self.tr("status_install_empty"), text_color="red")
             return
+        if not is_safe_winget_arg(pkg):
+            self.status_label.configure(text=self.tr("err_invalid_input"), text_color="red")
+            return
+        if not self.winget_path:
+            self.winget_cmd()
+            return
 
-        self.run_command_async([
-            "winget", "install", pkg,
-            "--accept-package-agreements", "--accept-source-agreements"
-        ])
+        cmd = self.winget_cmd(
+            "search", pkg, "--accept-source-agreements", "--disable-interactivity"
+        )
+        if cmd is None:
+            return
+
+        def handle_output(output: str):
+            items = self.parse_winget_table(output)
+            exact = [it["id"] for it in items if it["id"].lower() == pkg.lower()]
+            if exact:
+                self.install_selected([exact[0]])
+            elif len(items) == 1:
+                self.install_selected([items[0]["id"]])
+            elif len(items) > 1:
+                self.render_table(items, "search")
+                self.status_label.configure(
+                    text=self.tr("status_select_from_results"), text_color="orange"
+                )
+            else:
+                self.status_label.configure(
+                    text=self.tr("status_no_results", query=pkg), text_color="red"
+                )
+
+        self.run_command_async(cmd, on_done=handle_output, stream=True)
 
     def install_selected(self, selected: list[str]):
         """Installa in sequenza le app spuntate dalla tabella di ricerca."""
-        self.cancel_requested = False
-        self.set_busy(True, self.tr("status_installing_n", count=len(selected)))
-        self.log(self.tr("log_install_start", ids=", ".join(selected)), clear=True)
+        if self.busy:
+            return
+        if not self.winget_path:
+            self.winget_cmd()
+            return
+        ids = [pid for pid in selected if is_valid_package_id(pid)]
+        if not ids:
+            self.status_label.configure(text=self.tr("err_invalid_input"), text_color="red")
+            return
 
-        def worker():
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            for pid in selected:
-                if self.cancel_requested:
-                    break
-                self.after(0, lambda p=pid: self.log(self.tr("log_install_item", pid=p)))
-                cmd = [
-                    "winget", "install", "--id", pid, "--exact",
-                    "--accept-package-agreements", "--accept-source-agreements"
-                ]
-                try:
-                    proc = subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        creationflags=creation_flags
-                    )
-                    self.current_process = proc
-                    out, _ = proc.communicate()
-                    text = out.strip() or self.tr("completed_fallback")
-                    self.after(0, lambda o=text: self.log(o))
-                except Exception as e:
-                    self.after(0, lambda err=e: self.log(self.tr("error_prefix", err=err)))
-                finally:
-                    self.current_process = None
+        def make_cmd(pid: str) -> list[str]:
+            return [
+                self.winget_path, "install", "--id", pid, "--exact",
+                "--accept-package-agreements", "--accept-source-agreements"
+            ]
 
-            def finish():
-                if self.cancel_requested:
-                    self.log(self.tr("log_install_cancelled"))
-                    self.set_busy(False, self.tr("status_cancelled"))
-                else:
-                    self.set_busy(False, self.tr("status_install_done"))
-
-            self.after(0, finish)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self.run_batch(
+            ids,
+            make_cmd=make_cmd,
+            item_log_key="log_install_item",
+            start_log_key="log_install_start",
+            start_status_key="status_installing_n",
+            done_status_key="status_install_done",
+            cancelled_log_key="log_install_cancelled",
+            reload_after=False,
+        )
 
 
 if __name__ == "__main__":
