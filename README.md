@@ -1,6 +1,6 @@
 [🇮🇹 Leggi in Italiano](README.it.md)
 
-# Winget Manager v1.3
+# Winget Manager v1.3.1
 
 A desktop graphical interface in Python (**CustomTkinter**) for managing Windows packages via **winget** without using the command line. It supports viewing installed apps, checking and running updates, managing package *pins*, searching/installing online packages, and exporting lists, with instant **Italian / English** language switching.
 
@@ -62,7 +62,7 @@ Actions apply to **checked and visible** apps (or the single highlighted row if 
 
 ## Security & Reliability
 
-The internal architecture of v1.3 includes several built-in safeguards and stability improvements:
+The internal architecture of v1.3.1 includes several built-in safeguards and stability improvements:
 
 | Feature | Behavior |
 | :--- | :--- |

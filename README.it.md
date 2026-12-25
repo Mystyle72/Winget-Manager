@@ -1,6 +1,6 @@
 [🇬🇧 Read in English](README.md)
 
-# Winget Manager v1.3
+# Winget Manager v1.3.1
 
 Interfaccia grafica desktop in Python (**CustomTkinter**) per gestire i pacchetti Windows tramite **winget** senza usare la riga di comando. Supporta la visualizzazione delle app installate, il controllo e l'esecuzione degli aggiornamenti, la gestione dei blocchi (*pin*), la ricerca/installazione online e l'esportazione delle liste, con cambio lingua istantaneo **Italiano / Inglese**.
 
@@ -62,7 +62,7 @@ Le azioni operano sulle app **spuntate e visibili** (oppure sulla singola riga e
 
 ## Sicurezza e Affidabilità
 
-L'architettura interna della v1.3 include diverse misure di protezione e stabilità:
+L'architettura interna della v1.3.1 include diverse misure di protezione e stabilità:
 
 | Funzionalità | Comportamento |
 | :--- | :--- |

@@ -11,14 +11,14 @@ import customtkinter as ctk
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-APP_VERSION = "1.3"
+APP_VERSION = "1.3.1"
 
-# Timeout (secondi) per evitare che winget blocchi l'app all'infinito
+# Timeouts (seconds) to prevent winget from hanging the app indefinitely
 REFRESH_TIMEOUT = 30
 COMMAND_TIMEOUT = 300
 BATCH_ITEM_TIMEOUT = 900
 
-# Versioni considerate "sconosciute" in varie localizzazioni di winget
+# Versions treated as "unknown" across various winget localizations
 UNKNOWN_VERSIONS = {
     "unknown", "sconosciuto", "unbekannt", "inconnu", "desconocido",
     "desconhecido", "desconegut", "onbekend", "nieznana", "неизвестно",
@@ -31,8 +31,8 @@ def console_creation_flags() -> int:
 
 
 def resolve_executable(name: str) -> str | None:
-    """Risolve un eseguibile in percorso assoluto evitando la directory corrente
-    (su Windows CreateProcess cerca prima la cwd: potenziale hijack)."""
+    """Resolve an executable to an absolute path while avoiding the current directory
+    (on Windows CreateProcess searches cwd first: potential hijack)."""
     exe_name = name + ".exe"
     candidate_dirs = []
 
@@ -69,8 +69,8 @@ def resolve_executable(name: str) -> str | None:
 
 
 def is_safe_winget_arg(value: str, max_len: int = 512) -> bool:
-    """Valida un argomento testuale passato a winget (senza shell): niente
-    opzioni iniettate (prefisso '-'), niente caratteri di controllo."""
+    """Validate a text argument passed to winget (without shell): no injected
+    options (leading '-'), no control characters."""
     if not value or len(value) > max_len:
         return False
     if value.startswith("-") or value in (".", ".."):
@@ -81,8 +81,8 @@ def is_safe_winget_arg(value: str, max_len: int = 512) -> bool:
 
 
 def is_valid_package_id(pkg_id: str) -> bool:
-    """Valida un ID pacchetto. Gli ID ARP di winget possono contenere spazi e
-    backslash (es. 'ARP\\Machine\\X64\\Mozilla Firefox'), quindi sono ammessi."""
+    """Validate a package ID. Winget ARP IDs can contain spaces and
+    backslashes (e.g. 'ARP\\Machine\\X64\\Mozilla Firefox'), so they are allowed."""
     return is_safe_winget_arg(pkg_id) and any(ch.isalnum() for ch in pkg_id)
 
 
@@ -276,7 +276,7 @@ class WingetManagerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.lang = "it"  # Lingua predefinita: Italiano
+        self.lang = "en"  # Default language: English
 
         self.title(f"{self.tr('title')} v{APP_VERSION}")
         self.geometry("1120x700")
@@ -284,22 +284,22 @@ class WingetManagerApp(ctk.CTk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
-        # Stato della vista corrente
+        # Current view state
         self.current_mode = None      # "list", "upgrade", "pin", "search"
-        self.current_process = None   # Riferimento al Popen attivo
-        self.cancel_requested = False # Flag per fermare anche eventuali batch
-        self.closing = False          # Flag per evitare self.after su finestra distrutta
-        self.busy = False             # True mentre un comando winget è in esecuzione
-        self.all_items = []           # Dati completi restituiti da winget
-        self.visible_items = []       # Dati attualmente visibili dopo il filtro
-        self.checked_ids = set()      # ID delle app spuntate
-        self.pinned_ids = set()       # ID delle app con PIN attivo
+        self.current_process = None   # Reference to the active Popen object
+        self.cancel_requested = False # Flag to stop running commands and batches
+        self.closing = False          # Flag to avoid self.after on a destroyed window
+        self.busy = False             # True while a winget command is running
+        self.all_items = []           # Full dataset returned by winget
+        self.visible_items = []       # Rows currently visible after filtering
+        self.checked_ids = set()      # IDs of checked apps
+        self.pinned_ids = set()       # IDs of apps with an active PIN
 
-        # Percorsi assoluti risolti una sola volta (no hijack tramite cwd/PATH)
+        # Absolute paths resolved once (prevents hijack via cwd/PATH)
         self.winget_path = resolve_executable("winget")
         self.taskkill_path = resolve_executable("taskkill")
 
-        # --- Barra superiore: ricerca online, installazione e lingua ---
+        # --- Top bar: online search, install, and language ---
         top_frame = ctk.CTkFrame(self)
         top_frame.grid(row=0, column=0, padx=15, pady=(15, 5), sticky="ew")
         top_frame.grid_columnconfigure(0, weight=1)
@@ -327,17 +327,17 @@ class WingetManagerApp(ctk.CTk):
         )
         self.btn_install.grid(row=0, column=3, padx=5, pady=10)
 
-        self.lang_var = ctk.StringVar(value="IT")
+        self.lang_var = ctk.StringVar(value="EN")
         self.lang_menu = ctk.CTkOptionMenu(
             top_frame,
-            values=["IT", "EN"],
+            values=["EN", "IT"],
             width=68,
             variable=self.lang_var,
             command=self.change_language
         )
         self.lang_menu.grid(row=0, column=4, padx=(5, 10), pady=10)
 
-        # --- Barra pulsanti principali ---
+        # --- Main action bar ---
         action_frame = ctk.CTkFrame(self)
         action_frame.grid(row=1, column=0, padx=15, pady=5, sticky="ew")
 
@@ -387,13 +387,13 @@ class WingetManagerApp(ctk.CTk):
         self.status_label = ctk.CTkLabel(action_frame, text=self.tr("status_ready"), text_color="gray")
         self.status_label.pack(side="right", padx=15)
 
-        # --- Contenitore centrale (Filtro + Tabella Treeview + Barra Azioni Riga) ---
+        # --- Center container (Filter + Treeview table + Row action bar) ---
         center_frame = ctk.CTkFrame(self, fg_color="transparent")
         center_frame.grid(row=2, column=0, padx=15, pady=5, sticky="nsew")
         center_frame.grid_columnconfigure(0, weight=1)
         center_frame.grid_rowconfigure(1, weight=1)
 
-        # Barra filtro in tempo reale
+        # Live filter bar
         filter_frame = ctk.CTkFrame(center_frame, fg_color="transparent")
         filter_frame.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         filter_frame.grid_columnconfigure(0, weight=1)
@@ -414,7 +414,7 @@ class WingetManagerApp(ctk.CTk):
         )
         self.btn_clear_filter.grid(row=0, column=1)
 
-        # Stile scuro per Treeview
+        # Dark style for Treeview
         style = ttk.Style()
         style.theme_use("clam")
         style.configure(
@@ -439,7 +439,7 @@ class WingetManagerApp(ctk.CTk):
             foreground=[("selected", "white")]
         )
 
-        # Contenitore Treeview + Scrollbar
+        # Treeview + Scrollbar container
         tree_container = ctk.CTkFrame(center_frame, fg_color="transparent")
         tree_container.grid(row=1, column=0, sticky="nsew")
         tree_container.grid_columnconfigure(0, weight=1)
@@ -465,7 +465,7 @@ class WingetManagerApp(ctk.CTk):
         self.tree.column("version", width=145, anchor="w")
         self.tree.column("available", width=145, anchor="w")
 
-        # Tag colore e stile: verde per aggiornamenti, arancione grassetto per PIN, grassetto per Unknown
+        # Color and style tags: green for updates, bold orange for PIN, bold for Unknown
         self.tree.tag_configure("upgrade", foreground="#4ade80")
         self.tree.tag_configure("pinned", foreground="#d97706", font=("Segoe UI", 13, "bold"))
         self.tree.tag_configure("unknown", font=("Segoe UI", 13, "bold"))
@@ -478,10 +478,10 @@ class WingetManagerApp(ctk.CTk):
         self.tree.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
 
-        # Clic singolo per checkbox (doppio clic disattivato per evitare avvii accidentali)
+        # Single click for checkbox (double click disabled to avoid accidental launches)
         self.tree.bind("<Button-1>", self.on_tree_click)
 
-        # Barra azioni rapide per le righe selezionate
+        # Quick action bar for selected rows
         row_action_frame = ctk.CTkFrame(center_frame)
         row_action_frame.grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
@@ -528,14 +528,14 @@ class WingetManagerApp(ctk.CTk):
         )
         self.hint_label.pack(side="right", padx=12)
 
-        # Area log / output grezzo in basso
+        # Log / raw output area at the bottom
         self.log_box = ctk.CTkTextbox(self, height=130, font=("Consolas", 13))
         self.log_box.grid(row=3, column=0, padx=15, pady=(5, 15), sticky="ew")
         self.log_box.insert("0.0", self.tr("log_welcome"))
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        # Carica in background la lista dei PIN all'avvio per colorare subito le app bloccate
+        # Load pinned IDs in the background on startup to immediately highlight pinned apps
         if self.winget_path:
             self.after(200, self.refresh_pinned_ids_silently)
         else:
@@ -543,12 +543,12 @@ class WingetManagerApp(ctk.CTk):
             self.log(self.tr("err_no_winget"))
 
     def tr(self, key: str, **kwargs) -> str:
-        """Restituisce il testo tradotto nella lingua corrente."""
-        text = TRANSLATIONS.get(self.lang, TRANSLATIONS["it"]).get(key, key)
+        """Return the translated string for the current language."""
+        text = TRANSLATIONS.get(self.lang, TRANSLATIONS["en"]).get(key, key)
         return text.format(**kwargs) if kwargs else text
 
     def change_language(self, choice: str):
-        """Cambia lingua al volo (IT / EN) aggiornando tutti i widget."""
+        """Switch language on the fly (EN / IT) updating all widgets."""
         self.lang = "en" if choice == "EN" else "it"
         self.apply_language()
 
@@ -587,7 +587,7 @@ class WingetManagerApp(ctk.CTk):
         else:
             self.status_label.configure(text=self.tr("status_ready"), text_color="gray")
 
-        # Aggiorna il messaggio iniziale nel log se non sono ancora stati eseguiti comandi
+        # Update the initial log message if no commands have been run yet
         current_log = self.log_box.get("0.0", "end").strip()
         if current_log in (
             TRANSLATIONS["it"]["log_welcome"].strip(),
@@ -612,7 +612,7 @@ class WingetManagerApp(ctk.CTk):
         self.status_label.configure(text=msg, text_color="orange" if busy else "gray")
 
     def winget_cmd(self, *args: str) -> list[str] | None:
-        """Costruisce il comando winget usando il percorso assoluto risolto."""
+        """Build the winget command using the resolved absolute path."""
         if not self.winget_path:
             self.status_label.configure(text=self.tr("status_winget_missing"), text_color="red")
             self.log(self.tr("err_no_winget"))
@@ -620,7 +620,7 @@ class WingetManagerApp(ctk.CTk):
         return [self.winget_path, *args]
 
     def kill_process_tree(self, proc):
-        """Termina il processo e i suoi figli (usato da cancel e timeout)."""
+        """Terminate the process and its child processes (used by cancel and timeout)."""
         if not proc or proc.poll() is not None:
             return
         if self.taskkill_path:
@@ -630,7 +630,7 @@ class WingetManagerApp(ctk.CTk):
                     capture_output=True,
                     creationflags=console_creation_flags(),
                 )
-                # Se taskkill non ha chiuso il processo, prosegui con terminate()
+                # If taskkill did not terminate the process, fall back to terminate()
                 if proc.poll() is not None:
                     return
             except Exception:
@@ -641,7 +641,7 @@ class WingetManagerApp(ctk.CTk):
             pass
 
     def schedule_ui(self, fn):
-        """Esegue fn sul thread principale solo se la finestra non è in chiusura."""
+        """Run fn on the main thread only if the window is not closing."""
         if self.closing:
             return
         try:
@@ -650,7 +650,7 @@ class WingetManagerApp(ctk.CTk):
             pass
 
     def on_close(self):
-        """Chiude in sicurezza eventuali processi winget attivi prima di distruggere la UI."""
+        """Safely terminate any active winget processes before destroying the UI."""
         self.closing = True
         self.cancel_requested = True
         proc = self.current_process
@@ -659,7 +659,7 @@ class WingetManagerApp(ctk.CTk):
         self.destroy()
 
     def refresh_pinned_ids_silently(self):
-        """Aggiorna in background self.pinned_ids senza interferire con la vista corrente."""
+        """Refresh self.pinned_ids in the background without disturbing the current view."""
         if not self.winget_path:
             return
 
@@ -692,7 +692,7 @@ class WingetManagerApp(ctk.CTk):
             self.status_label.configure(text=self.tr("status_no_export"), text_color="red")
             return
 
-        # Esporta esattamente ciò che è visibile (rispetta filtro e opzione unknown)
+        # Export exactly what is currently visible (respects filter and unknown toggle)
         data_to_export = self.visible_items
         if not data_to_export:
             self.status_label.configure(text=self.tr("status_no_export"), text_color="red")
@@ -756,7 +756,7 @@ class WingetManagerApp(ctk.CTk):
 
     def log_stream(self, text: str, replace_last: bool = False):
         if replace_last:
-            # Cancella l'ultima riga solo se esiste oltre l'intestazione del comando
+            # Only delete the last line if it exists beyond the command header
             end_row = int(self.log_box.index("end-1c").split(".")[0])
             if end_row > 2:
                 self.log_box.delete("end-2l linestart", "end-1c")
@@ -764,7 +764,7 @@ class WingetManagerApp(ctk.CTk):
         self.log_box.see("end")
 
     def cancel_current(self):
-        """Interrompe il processo winget attivo e gli eventuali processi figli."""
+        """Terminate the active winget process and any child processes."""
         self.cancel_requested = True
         self.btn_cancel.configure(state="disabled")
         self.status_label.configure(text=self.tr("status_cancelling"), text_color="red")
@@ -774,7 +774,7 @@ class WingetManagerApp(ctk.CTk):
             self.kill_process_tree(proc)
 
     def reload_current_view(self, clear_log: bool = True):
-        """Ricarica la vista corrente con il comando winget corretto per la modalità."""
+        """Reload the current view using the winget command for its mode."""
         mode = self.current_mode
         if mode == "pin":
             self.list_pins(clear_log=clear_log)
@@ -802,17 +802,17 @@ class WingetManagerApp(ctk.CTk):
             self.status_label.configure(text=self.tr("status_none"), text_color="gray")
 
     def on_tree_click(self, event):
-        """Clic sulla colonna checkbox attiva/disattiva la spunta."""
+        """Toggle the checkbox when clicking the checkbox column."""
         region = self.tree.identify("region", event.x, event.y)
         col = self.tree.identify_column(event.x)
         row_id = self.tree.identify_row(event.y)
 
-        # Clic sull'intestazione della prima colonna: seleziona/deseleziona tutto
+        # Click on the first column header: select/deselect all
         if region == "heading" and col == "#1":
             self.toggle_select_all()
             return
 
-        # Clic su una cella della prima colonna (#1 = checkbox)
+        # Click on a cell in the first column (#1 = checkbox)
         if region == "cell" and col == "#1" and row_id:
             if row_id in self.checked_ids:
                 self.checked_ids.remove(row_id)
@@ -823,7 +823,7 @@ class WingetManagerApp(ctk.CTk):
             self.update_status_count()
 
     def get_selected_ids(self) -> list[str]:
-        # Usa solo gli elementi visibili: evita di agire su righe nascoste dal filtro
+        # Use only visible items to avoid acting on rows hidden by the filter
         if self.checked_ids:
             return [item["id"] for item in self.visible_items if item["id"] in self.checked_ids]
         return list(self.tree.selection())
@@ -882,7 +882,7 @@ class WingetManagerApp(ctk.CTk):
         if not self.confirm_destructive("confirm_uninstall", selected):
             return
         if not self.winget_path:
-            self.winget_cmd()  # mostra errore winget mancante
+            self.winget_cmd()  # Show missing winget error
             return
         self.run_batch(
             selected,
@@ -897,7 +897,7 @@ class WingetManagerApp(ctk.CTk):
         )
 
     def pin_single(self, pkg_id: str):
-        """Blocca l'app alla versione attuale per escluderla dagli aggiornamenti."""
+        """Pin the app to its current version to exclude it from upgrades."""
         if not is_valid_package_id(pkg_id):
             self.status_label.configure(text=self.tr("err_invalid_input"), text_color="red")
             return
@@ -912,7 +912,7 @@ class WingetManagerApp(ctk.CTk):
         self.run_command_async(cmd, on_done=on_done, strict_exit=True)
 
     def unpin_single(self, pkg_id: str):
-        """Rimuove il blocco (pin) dall'app."""
+        """Remove the pin from the app."""
         if not is_valid_package_id(pkg_id):
             self.status_label.configure(text=self.tr("err_invalid_input"), text_color="red")
             return
@@ -927,7 +927,7 @@ class WingetManagerApp(ctk.CTk):
         self.run_command_async(cmd, on_done=on_done, strict_exit=True)
 
     def parse_winget_table(self, raw_output: str) -> list[dict]:
-        """Estrae righe strutturate dall'output tabellare di winget list / upgrade / pin / search."""
+        """Extract structured rows from the tabular output of winget list / upgrade / pin / search."""
         lines = raw_output.splitlines()
         sep_idx = -1
 
@@ -994,7 +994,7 @@ class WingetManagerApp(ctk.CTk):
         for idx, item in enumerate(self.all_items):
             is_unknown = item["version"].strip().lower() in UNKNOWN_VERSIONS
 
-            # Se la casella è disattivata, nasconde subito le app con versione sconosciuta in list/upgrade
+            # When unchecked, hide apps with unknown version in list/upgrade immediately
             if (
                 self.current_mode in ("list", "upgrade")
                 and not self.include_unknown_var.get()
@@ -1006,10 +1006,10 @@ class WingetManagerApp(ctk.CTk):
             if not query or query in haystack:
                 tags = ["even" if len(self.visible_items) % 2 == 0 else "odd"]
                 self.visible_items.append(item)
-                # Arancione + grassetto per app con PIN
+                # Bold orange for pinned apps
                 if self.current_mode == "pin" or item["id"] in self.pinned_ids:
                     tags.append("pinned")
-                # Verde per aggiornamenti disponibili (solo viste list/upgrade)
+                # Green for available updates (list/upgrade views only)
                 elif (
                     self.current_mode in ("list", "upgrade")
                     and item["available"]
@@ -1017,7 +1017,7 @@ class WingetManagerApp(ctk.CTk):
                 ):
                     tags.append("upgrade")
 
-                # Grassetto per app con versione sconosciuta (es. Battle.net)
+                # Bold for apps with unknown version (e.g. Battle.net)
                 if is_unknown:
                     tags.append("unknown")
 
@@ -1037,7 +1037,7 @@ class WingetManagerApp(ctk.CTk):
         self.apply_filter()
 
     def clear_search(self):
-        """Azzera la casella di ricerca online e svuota la tabella se si è in modalità ricerca."""
+        """Clear the online search box and empty the table if currently in search mode."""
         self.search_entry.delete(0, "end")
         if self.current_mode == "search":
             self.all_items = []
@@ -1051,7 +1051,7 @@ class WingetManagerApp(ctk.CTk):
             self.status_label.configure(text=self.tr("status_search_field_cleared"), text_color="gray")
 
     def on_unknown_toggle(self):
-        """Ricarica winget solo in 'upgrade'; in 'list' filtra istantaneamente le righe già caricate."""
+        """Reload winget only in 'upgrade'; in 'list' filter already loaded rows instantly."""
         if self.current_mode == "upgrade":
             self.load_table("upgrade")
         else:
@@ -1211,7 +1211,7 @@ class WingetManagerApp(ctk.CTk):
         cmd = self.winget_cmd(mode, "--accept-source-agreements", "--disable-interactivity")
         if cmd is None:
             return
-        # --include-unknown è valido SOLO per 'winget upgrade', NON per 'winget list'
+        # --include-unknown is ONLY valid for 'winget upgrade', NOT for 'winget list'
         if mode == "upgrade" and self.include_unknown_var.get():
             cmd.append("--include-unknown")
 
@@ -1226,7 +1226,7 @@ class WingetManagerApp(ctk.CTk):
                   start_status_key: str, done_status_key: str, cancelled_log_key: str,
                   done_errors_status_key: str = "status_batch_done_errors",
                   reload_after: bool = True):
-        """Esegue in sequenza comandi winget per più pacchetti, con cancel e timeout."""
+        """Run winget commands sequentially for multiple packages with cancel and timeout."""
         if self.busy:
             return
         self.cancel_requested = False
@@ -1372,13 +1372,13 @@ class WingetManagerApp(ctk.CTk):
             return
         selected = self.get_selected_ids()
 
-        # Se l'utente ha spuntato (o selezionato) una o più app dalla tabella di ricerca
+        # If the user checked (or selected) one or more apps from the search results table
         if self.current_mode == "search" and selected:
             self.install_selected(selected)
             return
 
-        # Altrimenti: cerca il testo inserito e installa solo un pacchetto identificato
-        # con --id --exact (niente match fuzzy che potrebbe installare l'app sbagliata)
+        # Otherwise search for the entered text and only install a uniquely identified
+        # package with --id --exact (no fuzzy match that could install the wrong app)
         pkg = self.search_entry.get().strip()
         if not pkg:
             self.status_label.configure(text=self.tr("status_install_empty"), text_color="red")
@@ -1413,7 +1413,7 @@ class WingetManagerApp(ctk.CTk):
         self.run_command_async(cmd, on_done=handle_output, stream=True)
 
     def install_selected(self, selected: list[str]):
-        """Installa in sequenza le app spuntate dalla tabella di ricerca."""
+        """Sequentially install the apps checked in the search results table."""
         if self.busy:
             return
         if not self.winget_path:
