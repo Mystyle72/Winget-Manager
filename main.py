@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import customtkinter as ctk
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 
 # Timeout (secondi) per evitare che winget blocchi l'app all'infinito
 REFRESH_TIMEOUT = 30
@@ -119,6 +120,7 @@ TRANSLATIONS = {
         "export_ft_json": "File JSON",
         "export_ft_txt": "File di testo",
         "export_ft_all": "Tutti i file",
+        "export_pin_legend": "* = App bloccata (pin)",
         "log_exported": "Esportate {count} app in: {path}",
         "status_exported": "Esportazione completata",
         "log_export_err": "Errore durante l'esportazione: {err}",
@@ -169,6 +171,12 @@ TRANSLATIONS = {
         "confirm_hidden_note": "\n\nNota: altre {count} app spuntate sono nascoste dal filtro e non saranno incluse.",
         "log_timeout": "\n[Timeout: processo interrotto]",
         "err_timeout": "Timeout: il processo winget non ha risposto in tempo.",
+        "status_done_errors": "Completato con codice di errore {code}",
+        "status_batch_done_errors": "Batch completato ({ok}/{total} riusciti, {failed} falliti)",
+        "status_uninstall_done_errors": "Rimozione completata ({ok}/{total} riusciti, {failed} falliti)",
+        "status_install_done_errors": "Installazione completata ({ok}/{total} riusciti, {failed} falliti)",
+        "log_exit_code": "[Codice di uscita: {code}]",
+        "log_pin_multi_note": "Nota: elaborato '{pid}'; le altre {count} app spuntate sono state ignorate (Pin/Unpin agisce su un'app alla volta).",
     },
     "en": {
         "title": "Winget Manager",
@@ -203,6 +211,7 @@ TRANSLATIONS = {
         "export_ft_json": "JSON files",
         "export_ft_txt": "Text files",
         "export_ft_all": "All files",
+        "export_pin_legend": "* = Pinned app",
         "log_exported": "Exported {count} apps to: {path}",
         "status_exported": "Export completed",
         "log_export_err": "Error during export: {err}",
@@ -253,6 +262,12 @@ TRANSLATIONS = {
         "confirm_hidden_note": "\n\nNote: {count} more checked apps are hidden by the filter and will be ignored.",
         "log_timeout": "\n[Timeout: process terminated]",
         "err_timeout": "Timeout: the winget process did not respond in time.",
+        "status_done_errors": "Completed with exit code {code}",
+        "status_batch_done_errors": "Batch completed ({ok}/{total} succeeded, {failed} failed)",
+        "status_uninstall_done_errors": "Removal completed ({ok}/{total} succeeded, {failed} failed)",
+        "status_install_done_errors": "Installation completed ({ok}/{total} succeeded, {failed} failed)",
+        "log_exit_code": "[Exit code: {code}]",
+        "log_pin_multi_note": "Note: processed '{pid}'; {count} other checked apps were ignored (Pin/Unpin handles one app at a time).",
     },
 }
 
@@ -273,6 +288,7 @@ class WingetManagerApp(ctk.CTk):
         self.current_mode = None      # "list", "upgrade", "pin", "search"
         self.current_process = None   # Riferimento al Popen attivo
         self.cancel_requested = False # Flag per fermare anche eventuali batch
+        self.closing = False          # Flag per evitare self.after su finestra distrutta
         self.busy = False             # True mentre un comando winget è in esecuzione
         self.all_items = []           # Dati completi restituiti da winget
         self.visible_items = []       # Dati attualmente visibili dopo il filtro
@@ -517,6 +533,8 @@ class WingetManagerApp(ctk.CTk):
         self.log_box.grid(row=3, column=0, padx=15, pady=(5, 15), sticky="ew")
         self.log_box.insert("0.0", self.tr("log_welcome"))
 
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
         # Carica in background la lista dei PIN all'avvio per colorare subito le app bloccate
         if self.winget_path:
             self.after(200, self.refresh_pinned_ids_silently)
@@ -622,6 +640,24 @@ class WingetManagerApp(ctk.CTk):
         except Exception:
             pass
 
+    def schedule_ui(self, fn):
+        """Esegue fn sul thread principale solo se la finestra non è in chiusura."""
+        if self.closing:
+            return
+        try:
+            self.after(0, fn)
+        except Exception:
+            pass
+
+    def on_close(self):
+        """Chiude in sicurezza eventuali processi winget attivi prima di distruggere la UI."""
+        self.closing = True
+        self.cancel_requested = True
+        proc = self.current_process
+        if proc and proc.poll() is None:
+            self.kill_process_tree(proc)
+        self.destroy()
+
     def refresh_pinned_ids_silently(self):
         """Aggiorna in background self.pinned_ids senza interferire con la vista corrente."""
         if not self.winget_path:
@@ -645,7 +681,7 @@ class WingetManagerApp(ctk.CTk):
                     if self.all_items:
                         self.apply_filter()
 
-                self.after(0, apply)
+                self.schedule_ui(apply)
             except Exception:
                 pass
 
@@ -678,19 +714,31 @@ class WingetManagerApp(ctk.CTk):
             return
 
         try:
+            def is_pinned(item: dict) -> bool:
+                return self.current_mode == "pin" or item["id"] in self.pinned_ids
+
             if file_path.lower().endswith(".json"):
+                json_data = [
+                    {**item, "pinned": is_pinned(item)}
+                    for item in data_to_export
+                ]
                 with open(file_path, "w", encoding="utf-8") as f:
-                    json.dump(data_to_export, f, indent=2, ensure_ascii=False)
+                    json.dump(json_data, f, indent=2, ensure_ascii=False)
             else:
+                has_pinned = any(is_pinned(item) for item in data_to_export)
                 lines = [
-                    f"{self.tr('col_name'):<40} {self.tr('col_id'):<35} {self.tr('col_version'):<15} {self.tr('col_available')}",
-                    "-" * 105
+                    f"  {self.tr('col_name'):<40} {self.tr('col_id'):<35} {self.tr('col_version'):<15} {self.tr('col_available')}",
+                    "-" * 107
                 ]
                 for item in data_to_export:
+                    marker = "*" if is_pinned(item) else " "
                     lines.append(
-                        f"{item['name'][:39]:<40} {item['id'][:34]:<35} "
+                        f"{marker} {item['name'][:39]:<40} {item['id'][:34]:<35} "
                         f"{item['version'][:14]:<15} {item['available'] or '-'}"
                     )
+                if has_pinned:
+                    lines.append("")
+                    lines.append(self.tr("export_pin_legend"))
                 with open(file_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(lines) + "\n")
 
@@ -725,18 +773,18 @@ class WingetManagerApp(ctk.CTk):
         if proc and proc.poll() is None:
             self.kill_process_tree(proc)
 
-    def reload_current_view(self):
+    def reload_current_view(self, clear_log: bool = True):
         """Ricarica la vista corrente con il comando winget corretto per la modalità."""
         mode = self.current_mode
         if mode == "pin":
-            self.list_pins()
+            self.list_pins(clear_log=clear_log)
         elif mode == "search":
             if self.search_entry.get().strip():
-                self.search_pkg()
+                self.search_pkg(clear_log=clear_log)
         elif mode == "list":
-            self.load_table("list")
-        else:
-            self.load_table("upgrade")
+            self.load_table("list", clear_log=clear_log)
+        elif mode == "upgrade":
+            self.load_table("upgrade", clear_log=clear_log)
 
     def update_status_count(self):
         if self.all_items:
@@ -791,7 +839,7 @@ class WingetManagerApp(ctk.CTk):
             msg += self.tr("confirm_hidden_note", count=hidden)
         return messagebox.askyesno(self.tr("confirm_title"), msg, parent=self)
 
-    def list_pins(self):
+    def list_pins(self, clear_log: bool = True):
         if self.busy:
             return
         cmd = self.winget_cmd(
@@ -806,13 +854,15 @@ class WingetManagerApp(ctk.CTk):
             self.render_table(items, "pin")
             self.log(self.tr("log_found_pins", count=len(items)))
 
-        self.run_command_async(cmd, on_done=handle_output, stream=False)
+        self.run_command_async(cmd, on_done=handle_output, stream=False, clear_log=clear_log)
 
     def pin_selected(self):
         selected = self.get_selected_ids()
         if not selected:
             self.status_label.configure(text=self.tr("status_sel_pin"), text_color="red")
             return
+        if len(selected) > 1:
+            self.log(self.tr("log_pin_multi_note", pid=selected[0], count=len(selected) - 1))
         self.pin_single(selected[0])
 
     def unpin_selected(self):
@@ -820,6 +870,8 @@ class WingetManagerApp(ctk.CTk):
         if not selected:
             self.status_label.configure(text=self.tr("status_sel_unpin"), text_color="red")
             return
+        if len(selected) > 1:
+            self.log(self.tr("log_pin_multi_note", pid=selected[0], count=len(selected) - 1))
         self.unpin_single(selected[0])
 
     def uninstall_selected(self):
@@ -839,6 +891,7 @@ class WingetManagerApp(ctk.CTk):
             start_log_key="log_uninstall_start",
             start_status_key="status_uninstalling_n",
             done_status_key="status_uninstall_done",
+            done_errors_status_key="status_uninstall_done_errors",
             cancelled_log_key="log_uninstall_cancelled",
             reload_after=True,
         )
@@ -852,12 +905,11 @@ class WingetManagerApp(ctk.CTk):
         if cmd is None:
             return
 
-        def on_done(out: str):
-            self.log(out)
+        def on_done(_out: str):
             self.pinned_ids.add(pkg_id)
-            self.reload_current_view()
+            self.reload_current_view(clear_log=False)
 
-        self.run_command_async(cmd, on_done=on_done)
+        self.run_command_async(cmd, on_done=on_done, strict_exit=True)
 
     def unpin_single(self, pkg_id: str):
         """Rimuove il blocco (pin) dall'app."""
@@ -868,12 +920,11 @@ class WingetManagerApp(ctk.CTk):
         if cmd is None:
             return
 
-        def on_done(out: str):
-            self.log(out)
+        def on_done(_out: str):
             self.pinned_ids.discard(pkg_id)
-            self.reload_current_view()
+            self.reload_current_view(clear_log=False)
 
-        self.run_command_async(cmd, on_done=on_done)
+        self.run_command_async(cmd, on_done=on_done, strict_exit=True)
 
     def parse_winget_table(self, raw_output: str) -> list[dict]:
         """Estrae righe strutturate dall'output tabellare di winget list / upgrade / pin / search."""
@@ -953,13 +1004,17 @@ class WingetManagerApp(ctk.CTk):
 
             haystack = f"{item['name']} {item['id']} {item['version']} {item['available']}".lower()
             if not query or query in haystack:
+                tags = ["even" if len(self.visible_items) % 2 == 0 else "odd"]
                 self.visible_items.append(item)
-                tags = ["even" if idx % 2 == 0 else "odd"]
                 # Arancione + grassetto per app con PIN
                 if self.current_mode == "pin" or item["id"] in self.pinned_ids:
                     tags.append("pinned")
-                # Verde per aggiornamenti disponibili
-                elif item["available"] and item["available"].lower() not in ("winget", "msstore"):
+                # Verde per aggiornamenti disponibili (solo viste list/upgrade)
+                elif (
+                    self.current_mode in ("list", "upgrade")
+                    and item["available"]
+                    and item["available"].lower() not in ("winget", "msstore")
+                ):
                     tags.append("upgrade")
 
                 # Grassetto per app con versione sconosciuta (es. Battle.net)
@@ -1017,16 +1072,18 @@ class WingetManagerApp(ctk.CTk):
         self.update_status_count()
 
     def run_command_async(self, command: list[str], on_done=None, stream: bool = True,
-                          timeout: float = COMMAND_TIMEOUT):
+                          timeout: float = COMMAND_TIMEOUT, strict_exit: bool = False,
+                          clear_log: bool = True):
         if self.busy:
             return
         self.cancel_requested = False
         self.set_busy(True, self.tr("status_running"))
-        self.log(f"> {' '.join(command)}", clear=True)
+        self.log(f"> {' '.join(command)}", clear=clear_log)
 
         def worker():
             collected_output = []
             error_msg = None
+            returncode = None
             timed_out_event = threading.Event()
             process = None
             timer = None
@@ -1035,10 +1092,6 @@ class WingetManagerApp(ctk.CTk):
                     command,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
                     creationflags=console_creation_flags(),
                 )
                 self.current_process = process
@@ -1058,36 +1111,62 @@ class WingetManagerApp(ctk.CTk):
                 timer.start()
 
                 try:
-                    buffer = []
-                    while True:
-                        if self.cancel_requested or timed_out_event.is_set():
-                            break
-                        ch = process.stdout.read(1)
-                        if not ch:
-                            if process.poll() is not None:
-                                break
-                            time.sleep(0.01)
-                            continue
+                    stdout_text = io.TextIOWrapper(
+                        process.stdout,
+                        encoding="utf-8",
+                        errors="replace",
+                        newline="",
+                    )
+                    if stream:
+                        buffer = []
+                        pending_cr = False
 
-                        if ch in ("\n", "\r"):
+                        def emit_line(is_cr_only: bool):
                             line = "".join(buffer).strip()
                             buffer.clear()
                             if line:
                                 collected_output.append(line)
-                                if stream:
-                                    is_progress = ch == "\r" or line in ("-", "\\", "|", "/")
-                                    self.after(0, lambda l=line, p=is_progress: self.log_stream(l, replace_last=p))
-                        else:
-                            buffer.append(ch)
+                                is_progress = is_cr_only or line in ("-", "\\", "|", "/")
+                                self.schedule_ui(
+                                    lambda l=line, p=is_progress: self.log_stream(l, replace_last=p)
+                                )
 
-                    if buffer and not self.cancel_requested and not timed_out_event.is_set():
-                        line = "".join(buffer).strip()
-                        if line:
-                            collected_output.append(line)
-                            if stream:
-                                self.after(0, lambda l=line: self.log_stream(l))
+                        while True:
+                            if self.cancel_requested or timed_out_event.is_set():
+                                break
+                            ch = stdout_text.read(1)
+                            if not ch:
+                                if process.poll() is not None:
+                                    break
+                                time.sleep(0.01)
+                                continue
 
-                    process.wait()
+                            if pending_cr:
+                                pending_cr = False
+                                if ch == "\n":
+                                    emit_line(is_cr_only=False)
+                                    continue
+                                emit_line(is_cr_only=True)
+
+                            if ch == "\r":
+                                pending_cr = True
+                            elif ch == "\n":
+                                emit_line(is_cr_only=False)
+                            else:
+                                buffer.append(ch)
+
+                        if buffer and not self.cancel_requested and not timed_out_event.is_set():
+                            emit_line(is_cr_only=pending_cr)
+                    else:
+                        for raw_line in stdout_text:
+                            if self.cancel_requested or timed_out_event.is_set():
+                                break
+                            for part in raw_line.replace("\r\n", "\n").split("\r"):
+                                line = part.strip()
+                                if line:
+                                    collected_output.append(line)
+
+                    returncode = process.wait()
                 except Exception as e:
                     if not self.cancel_requested and not timed_out_event.is_set():
                         error_msg = self.tr("err_unexpected", err=e)
@@ -1101,11 +1180,13 @@ class WingetManagerApp(ctk.CTk):
             full_output = "\n".join(collected_output)
 
             if error_msg:
-                self.after(0, lambda msg=error_msg: self.log(msg))
+                self.schedule_ui(lambda msg=error_msg: self.log(msg))
             if timed_out:
-                self.after(0, lambda: self.log(self.tr("log_timeout")))
+                self.schedule_ui(lambda: self.log(self.tr("log_timeout")))
 
             def finish():
+                if self.closing:
+                    return
                 if error_msg:
                     self.set_busy(False, error_msg)
                 elif self.cancel_requested:
@@ -1113,16 +1194,20 @@ class WingetManagerApp(ctk.CTk):
                     self.set_busy(False, self.tr("status_cancelled"))
                 elif timed_out:
                     self.set_busy(False, self.tr("err_timeout"))
+                elif strict_exit and returncode not in (0, None):
+                    self.log(self.tr("log_exit_code", code=returncode))
+                    self.set_busy(False, self.tr("status_done_errors", code=returncode))
+                    self.status_label.configure(text_color="orange")
                 else:
                     self.set_busy(False, self.tr("status_done"))
                     if on_done:
                         on_done(full_output)
 
-            self.after(0, finish)
+            self.schedule_ui(finish)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def load_table(self, mode: str):
+    def load_table(self, mode: str, clear_log: bool = True):
         cmd = self.winget_cmd(mode, "--accept-source-agreements", "--disable-interactivity")
         if cmd is None:
             return
@@ -1135,10 +1220,11 @@ class WingetManagerApp(ctk.CTk):
             self.render_table(items, mode)
             self.log(self.tr("log_found_apps", count=len(items)))
 
-        self.run_command_async(cmd, on_done=handle_output, stream=False)
+        self.run_command_async(cmd, on_done=handle_output, stream=False, clear_log=clear_log)
 
     def run_batch(self, ids: list[str], make_cmd, item_log_key: str, start_log_key: str,
                   start_status_key: str, done_status_key: str, cancelled_log_key: str,
+                  done_errors_status_key: str = "status_batch_done_errors",
                   reload_after: bool = True):
         """Esegue in sequenza comandi winget per più pacchetti, con cancel e timeout."""
         if self.busy:
@@ -1148,10 +1234,12 @@ class WingetManagerApp(ctk.CTk):
         self.log(self.tr(start_log_key, ids=", ".join(ids)), clear=True)
 
         def worker():
+            ok_count = 0
+            failed_count = 0
             for pid in ids:
                 if self.cancel_requested:
                     break
-                self.after(0, lambda p=pid: self.log(self.tr(item_log_key, pid=p)))
+                self.schedule_ui(lambda p=pid: self.log(self.tr(item_log_key, pid=p)))
                 proc = None
                 try:
                     proc = subprocess.Popen(
@@ -1173,26 +1261,47 @@ class WingetManagerApp(ctk.CTk):
                         out = ""
 
                     if timed_out:
-                        self.after(0, lambda: self.log(self.tr("log_timeout")))
+                        failed_count += 1
+                        self.schedule_ui(lambda: self.log(self.tr("log_timeout")))
                     else:
                         text = out.strip() or self.tr("completed_fallback")
-                        self.after(0, lambda o=text: self.log(o))
+                        self.schedule_ui(lambda o=text: self.log(o))
+                        if proc.returncode == 0:
+                            ok_count += 1
+                        else:
+                            failed_count += 1
+                            rc = proc.returncode
+                            self.schedule_ui(lambda code=rc: self.log(self.tr("log_exit_code", code=code)))
                 except Exception as e:
-                    self.after(0, lambda err=e: self.log(self.tr("error_prefix", err=err)))
+                    failed_count += 1
+                    self.schedule_ui(lambda err=e: self.log(self.tr("error_prefix", err=err)))
                 finally:
                     if self.current_process is proc:
                         self.current_process = None
 
             def finish():
+                if self.closing:
+                    return
                 if self.cancel_requested:
                     self.log(self.tr(cancelled_log_key))
                     self.set_busy(False, self.tr("status_cancelled"))
+                elif failed_count > 0:
+                    msg = self.tr(
+                        done_errors_status_key,
+                        ok=ok_count,
+                        total=len(ids),
+                        failed=failed_count,
+                    )
+                    self.set_busy(False, msg)
+                    self.status_label.configure(text_color="orange")
+                    if reload_after:
+                        self.reload_current_view(clear_log=False)
                 else:
                     self.set_busy(False, self.tr(done_status_key))
                     if reload_after:
-                        self.reload_current_view()
+                        self.reload_current_view(clear_log=False)
 
-            self.after(0, finish)
+            self.schedule_ui(finish)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1227,16 +1336,19 @@ class WingetManagerApp(ctk.CTk):
             start_log_key="log_batch_start",
             start_status_key="status_upgrading_n",
             done_status_key="status_batch_done",
+            done_errors_status_key="status_batch_done_errors",
             cancelled_log_key="log_batch_cancelled",
             reload_after=True,
         )
 
-    def search_pkg(self):
+    def search_pkg(self, clear_log: bool = True):
+        if self.busy:
+            return
         query = self.search_entry.get().strip()
         if not query:
             self.status_label.configure(text=self.tr("status_search_empty"), text_color="red")
             return
-        if query.startswith("-") or not is_safe_winget_arg(query):
+        if not is_safe_winget_arg(query):
             self.status_label.configure(text=self.tr("err_invalid_input"), text_color="red")
             return
 
@@ -1253,7 +1365,7 @@ class WingetManagerApp(ctk.CTk):
             if not items:
                 self.log(output)
 
-        self.run_command_async(cmd, on_done=handle_output, stream=False)
+        self.run_command_async(cmd, on_done=handle_output, stream=False, clear_log=clear_log)
 
     def install_pkg(self):
         if self.busy:
@@ -1273,9 +1385,6 @@ class WingetManagerApp(ctk.CTk):
             return
         if not is_safe_winget_arg(pkg):
             self.status_label.configure(text=self.tr("err_invalid_input"), text_color="red")
-            return
-        if not self.winget_path:
-            self.winget_cmd()
             return
 
         cmd = self.winget_cmd(
@@ -1328,6 +1437,7 @@ class WingetManagerApp(ctk.CTk):
             start_log_key="log_install_start",
             start_status_key="status_installing_n",
             done_status_key="status_install_done",
+            done_errors_status_key="status_install_done_errors",
             cancelled_log_key="log_install_cancelled",
             reload_after=False,
         )
