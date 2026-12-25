@@ -4,6 +4,8 @@
 
 A desktop graphical interface in Python (**CustomTkinter**) for managing Windows packages via **winget** without using the command line. It supports viewing installed apps, checking and running updates, managing package *pins*, searching/installing online packages, and exporting lists, with instant **Italian / English** language switching.
 
+![Winget Manager v1.3.1](assets/screenshot.png)
+
 ## Requirements & Launch
 
 * **Operating System:** Windows 10 / 11 with **App Installer** (`winget`) installed.
@@ -71,3 +73,11 @@ The internal architecture of v1.3.1 includes several built-in safeguards and sta
 | **Exact matching** | Every install, update, uninstall, or pin uses `--id <ID> --exact` to avoid ambiguity or wrong matches. |
 | **Confirmations & filters** | Updates and removals require explicit confirmation and only act on visible rows (warning you if checked apps are hidden by the filter). |
 | **Timeouts & threading** | All commands run on background threads with automatic timeouts (`30s` pin refresh, `300s` single commands, `900s` per batch item) to keep the UI responsive. |
+
+---
+
+## License & Support
+
+Released under the [MIT License](LICENSE).
+
+Personal project shared as-is; issues and pull requests are welcome, with no guarantee of maintenance.
