@@ -10,7 +10,7 @@ import customtkinter as ctk
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 
 # Timeout (secondi) per evitare che winget blocchi l'app all'infinito
 REFRESH_TIMEOUT = 30
@@ -154,7 +154,7 @@ TRANSLATIONS = {
         "status_install_done": "Installazione completata",
         "completed_fallback": "Completato.",
         "error_prefix": "Errore: {err}",
-        "err_invalid_input": "Input non valido: non può iniziare con '-' né contenere spazi.",
+        "err_invalid_input": "Input non valido: non può iniziare con '-' né contenere caratteri di controllo.",
         "status_winget_missing": "winget non trovato nel sistema",
         "status_select_from_results": "Trovati più pacchetti: seleziona quello desiderato nella tabella",
         "status_no_results": "Nessun pacchetto trovato per '{query}'",
@@ -238,7 +238,7 @@ TRANSLATIONS = {
         "status_install_done": "Installation completed",
         "completed_fallback": "Completed.",
         "error_prefix": "Error: {err}",
-        "err_invalid_input": "Invalid input: it cannot start with '-' or contain spaces.",
+        "err_invalid_input": "Invalid input: it cannot start with '-' or contain control characters.",
         "status_winget_missing": "winget not found on this system",
         "status_select_from_results": "Multiple packages found: select the one you want in the table",
         "status_no_results": "No packages found for '{query}'",
@@ -605,18 +605,22 @@ class WingetManagerApp(ctk.CTk):
         """Termina il processo e i suoi figli (usato da cancel e timeout)."""
         if not proc or proc.poll() is not None:
             return
-        try:
-            taskkill = self.taskkill_path or "taskkill"
-            subprocess.run(
-                [taskkill, "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True,
-                creationflags=console_creation_flags(),
-            )
-        except Exception:
+        if self.taskkill_path:
             try:
-                proc.terminate()
+                subprocess.run(
+                    [self.taskkill_path, "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    creationflags=console_creation_flags(),
+                )
+                # Se taskkill non ha chiuso il processo, prosegui con terminate()
+                if proc.poll() is not None:
+                    return
             except Exception:
                 pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
 
     def refresh_pinned_ids_silently(self):
         """Aggiorna in background self.pinned_ids senza interferire con la vista corrente."""
@@ -1023,8 +1027,9 @@ class WingetManagerApp(ctk.CTk):
         def worker():
             collected_output = []
             error_msg = None
-            timed_out = False
+            timed_out_event = threading.Event()
             process = None
+            timer = None
             try:
                 process = subprocess.Popen(
                     command,
@@ -1043,15 +1048,19 @@ class WingetManagerApp(ctk.CTk):
                 error_msg = self.tr("err_unexpected", err=e)
 
             if process is not None:
+                def on_timeout():
+                    if not self.cancel_requested and process.poll() is None:
+                        timed_out_event.set()
+                        self.kill_process_tree(process)
+
+                timer = threading.Timer(timeout, on_timeout)
+                timer.daemon = True
+                timer.start()
+
                 try:
                     buffer = []
-                    start_time = time.monotonic()
                     while True:
-                        if self.cancel_requested:
-                            break
-                        if time.monotonic() - start_time > timeout:
-                            timed_out = True
-                            self.kill_process_tree(process)
+                        if self.cancel_requested or timed_out_event.is_set():
                             break
                         ch = process.stdout.read(1)
                         if not ch:
@@ -1071,7 +1080,7 @@ class WingetManagerApp(ctk.CTk):
                         else:
                             buffer.append(ch)
 
-                    if buffer and not self.cancel_requested and not timed_out:
+                    if buffer and not self.cancel_requested and not timed_out_event.is_set():
                         line = "".join(buffer).strip()
                         if line:
                             collected_output.append(line)
@@ -1080,12 +1089,15 @@ class WingetManagerApp(ctk.CTk):
 
                     process.wait()
                 except Exception as e:
-                    if not self.cancel_requested and not timed_out:
+                    if not self.cancel_requested and not timed_out_event.is_set():
                         error_msg = self.tr("err_unexpected", err=e)
                 finally:
+                    if timer is not None:
+                        timer.cancel()
                     if self.current_process is process:
                         self.current_process = None
 
+            timed_out = timed_out_event.is_set()
             full_output = "\n".join(collected_output)
 
             if error_msg:
